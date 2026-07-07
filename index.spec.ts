@@ -1,5 +1,9 @@
 import { test, expect, describe, beforeAll } from "bun:test"
 import { OpenCodeIgnore } from "./index"
+import { spawnSync } from "node:child_process"
+import { mkdtemp, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { pathToFileURL } from "node:url"
 import path from "path"
 
 // Test data directory is the project root for all tests
@@ -74,6 +78,57 @@ describe("Ignore File Loading", () => {
       .rejects.toThrow(/Access denied/)
     expect(callHook(hook, "read", { filePath: "allowed.txt" }))
       .resolves.toBeUndefined()
+  })
+
+  test("loads .ignore in Node without Bun global", async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), "test-ignore-node-"))
+    const outDir = await mkdtemp(path.join(tmpdir(), "opencode-ignore-dist-"))
+    await writeFile(path.join(tempDir, ".ignore"), "blocked.txt\n")
+
+    const build = spawnSync(
+      "bun",
+      ["build", "./index.ts", "--outdir", outDir, "--target", "node"],
+      { cwd: process.cwd(), encoding: "utf8" },
+    )
+    expect(build.status, build.stderr || build.stdout).toBe(0)
+
+    const script = `
+      import { OpenCodeIgnore } from ${JSON.stringify(pathToFileURL(path.join(outDir, "index.js")).href)}
+
+      const plugin = await OpenCodeIgnore({
+        project: {},
+        client: {},
+        $: {},
+        directory: ${JSON.stringify(tempDir)},
+        worktree: ${JSON.stringify(tempDir)},
+      })
+      const hook = plugin["tool.execute.before"]
+
+      try {
+        await hook(
+          { tool: "read", sessionID: "test", callID: "test" },
+          { args: { filePath: "blocked.txt" } },
+        )
+        console.error("blocked path was allowed")
+        process.exit(1)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!message.includes("Access denied")) {
+          console.error(message)
+          process.exit(1)
+        }
+      }
+
+      await hook(
+        { tool: "read", sessionID: "test", callID: "test" },
+        { args: { filePath: "allowed.txt" } },
+      )
+    `
+
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+    })
+    expect(result.status, result.stderr || result.stdout).toBe(0)
   })
 })
 
