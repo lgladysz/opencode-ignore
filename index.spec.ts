@@ -1,6 +1,8 @@
-import { test, expect, describe, beforeAll } from "bun:test"
+import { test, expect, describe, beforeAll, afterEach } from "bun:test"
 import { OpenCodeIgnore } from "./index"
 import path from "path"
+import { mkdtemp, rm, mkdir } from "fs/promises"
+import { tmpdir } from "os"
 
 // Test data directory is the project root for all tests
 const TEST_PROJECT_ROOT = path.join(process.cwd(), "test-data")
@@ -732,5 +734,176 @@ describe("Grep Tool Result Filtering", () => {
 
     // Should return unchanged for non-grep tools
     expect(filtered).toEqual(mockOutput)
+  })
+})
+
+describe("Non-Git Directory Resolution", () => {
+  const createdDirs: string[] = []
+
+  afterEach(async () => {
+    for (const dir of createdDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  async function makeProject(ignoreContent?: string) {
+    const dir = await mkdtemp(path.join(tmpdir(), "oci-non-git-"))
+    createdDirs.push(dir)
+    if (ignoreContent !== undefined) {
+      await Bun.write(path.join(dir, ".ignore"), ignoreContent)
+    }
+    return dir
+  }
+
+  async function createPluginAt(directory?: string, worktree?: string) {
+    return await OpenCodeIgnore({
+      project: {} as any,
+      client: {} as any,
+      $: {} as any,
+      directory,
+      worktree,
+    })
+  }
+
+  test("regression: worktree '/' (global project) must not disable protection", async () => {
+    const dir = await makeProject(".env*\n!.env.example\n")
+    const plugin = await createPluginAt(dir, "/")
+    const hook = plugin["tool.execute.before"]!
+
+    expect(callHook(hook, "read", { filePath: path.join(dir, ".env") }))
+      .rejects.toThrow(/Access denied.*\.env/)
+    expect(callHook(hook, "read", { filePath: path.join(dir, ".env.example") }))
+      .resolves.toBeUndefined()
+  })
+
+  test("regression: relative paths blocked when worktree is '/'", async () => {
+    const dir = await makeProject("*.key\n")
+    const plugin = await createPluginAt(dir, "/")
+    const hook = plugin["tool.execute.before"]!
+
+    expect(callHook(hook, "read", { filePath: "private.key" }))
+      .rejects.toThrow(/Access denied/)
+  })
+
+  test("handles undefined worktree", async () => {
+    const dir = await makeProject("secrets.json\n")
+    const plugin = await createPluginAt(dir, undefined)
+    const hook = plugin["tool.execute.before"]!
+
+    expect(callHook(hook, "read", { filePath: "secrets.json" }))
+      .rejects.toThrow(/Access denied/)
+  })
+
+  test("prefers worktree .ignore when it exists there", async () => {
+    const wt = await makeProject("*.secret\n")
+    const sub = await mkdtemp(path.join(wt, "sub-"))
+    createdDirs.push(sub)
+    await Bun.write(path.join(sub, ".ignore"), "*.other\n")
+
+    const plugin = await createPluginAt(sub, wt)
+    const hook = plugin["tool.execute.before"]!
+
+    expect(callHook(hook, "read", { filePath: "x.secret" }))
+      .rejects.toThrow(/Access denied/)
+    expect(callHook(hook, "read", { filePath: "y.other" })).resolves.toBeUndefined()
+  })
+
+  test("falls back to directory when worktree lacks .ignore", async () => {
+    const wt = await mkdtemp(path.join(tmpdir(), "oci-empty-wt-"))
+    createdDirs.push(wt)
+    const dir = await makeProject("*.secret\n")
+
+    const plugin = await createPluginAt(dir, wt)
+    const hook = plugin["tool.execute.before"]!
+
+    expect(callHook(hook, "read", { filePath: "x.secret" }))
+      .rejects.toThrow(/Access denied/)
+  })
+})
+
+describe("External Ignore Resolution", () => {
+  let baseDir: string
+  let projA: string
+  const createdDirs: string[] = []
+
+  afterEach(async () => {
+    for (const dir of createdDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  async function setup({ parentIgnore, siblingIgnore }: { parentIgnore?: string; siblingIgnore?: string }) {
+    baseDir = await mkdtemp(path.join(tmpdir(), "oci-ext-"))
+    createdDirs.push(baseDir)
+    projA = path.join(baseDir, "projA")
+    const projB = path.join(baseDir, "projB")
+    await mkdir(projA)
+    await mkdir(projB)
+
+    if (parentIgnore !== undefined) {
+      await Bun.write(path.join(baseDir, ".ignore"), parentIgnore)
+    }
+    if (siblingIgnore !== undefined) {
+      await Bun.write(path.join(projB, ".ignore"), siblingIgnore)
+    }
+    return projB
+  }
+
+  function hookFor() {
+    return OpenCodeIgnore({
+      project: {} as any,
+      client: {} as any,
+      $: {} as any,
+      directory: projA,
+      worktree: undefined,
+    }).then((p) => p["tool.execute.before"]!)
+  }
+
+  test("blocks sibling file governed by its own .ignore", async () => {
+    const projB = await setup({ siblingIgnore: ".env*\n" })
+    const hook = await hookFor()
+
+    expect(callHook(hook, "read", { filePath: path.join(projB, ".env") }))
+      .rejects.toThrow(/Access denied.*\.env/)
+  })
+
+  test("allows sibling files when no .ignore governs them", async () => {
+    const projB = await setup({})
+    const hook = await hookFor()
+
+    expect(callHook(hook, "read", { filePath: path.join(projB, "notes.txt") }))
+      .resolves.toBeUndefined()
+  })
+
+  test("respects negation in governing sibling .ignore", async () => {
+    const projB = await setup({ siblingIgnore: ".env*\n!.env.example\n" })
+    const hook = await hookFor()
+
+    expect(callHook(hook, "read", { filePath: path.join(projB, ".env.example") }))
+      .resolves.toBeUndefined()
+    expect(callHook(hook, "read", { filePath: path.join(projB, ".env.local") }))
+      .rejects.toThrow(/Access denied/)
+  })
+
+  test("blocks via relative out-of-root path", async () => {
+    const projB = await setup({ siblingIgnore: ".env*\n" })
+    const hook = await hookFor()
+
+    expect(callHook(hook, "read", { filePath: "../projB/.env" }))
+      .rejects.toThrow(/Access denied/)
+    void projB
+  })
+
+  test("deepest decisive match wins: child negation overrides parent ignore", async () => {
+    await setup({ parentIgnore: "*.log\n" })
+    const child = path.join(baseDir, "child")
+    await mkdir(child)
+    await Bun.write(path.join(child, ".ignore"), "!keep.log\n")
+    const hook = await hookFor()
+
+    expect(callHook(hook, "read", { filePath: path.join(child, "keep.log") }))
+      .resolves.toBeUndefined()
+    expect(callHook(hook, "read", { filePath: path.join(child, "drop.log") }))
+      .rejects.toThrow(/Access denied/)
   })
 })

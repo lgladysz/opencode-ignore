@@ -1,7 +1,7 @@
 import type {Plugin} from "@opencode-ai/plugin"
 import ignore from "ignore"
 import {isPathValid} from "ignore"
-import {join, isAbsolute, relative} from "path"
+import {join, isAbsolute, relative, dirname, parse} from "path"
 
 /**
  * Load ignore patterns from project root
@@ -19,6 +19,31 @@ async function loadIgnore(projectRoot: string): Promise<ReturnType<typeof ignore
   }
   
   return null
+}
+
+/**
+ * Resolve the directory whose .ignore file governs this session
+ *
+ * OpenCode passes worktree="/" (truthy but meaningless) for non-git directories
+ * assigned to the synthetic "global" project. Naive `worktree || directory`
+ * then resolves the project root to "/" and misses the .ignore sitting in the
+ * actual working directory. We therefore only trust a worktree that actually
+ * contains a .ignore, falling back to the directory, then to cwd.
+ *
+ * @param directory - Current working directory from plugin context
+ * @param worktree - Git worktree root from plugin context (may be "/" or undefined)
+ * @returns Directory to load .ignore from
+ */
+export async function resolveIgnoreRoot(directory?: string, worktree?: string): Promise<string> {
+  const candidates = [worktree, directory].filter((root): root is string => !!root && root !== "/")
+
+  for (const candidate of candidates) {
+    if (await Bun.file(join(candidate, ".ignore")).exists()) {
+      return candidate
+    }
+  }
+
+  return directory ?? candidates[0] ?? "."
 }
 
 /**
@@ -67,7 +92,92 @@ function normalizePath(targetPath: string, projectRoot: string, isDirectory: boo
 }
 
 /**
- * Check if a path should be blocked by .ignore patterns
+ * Check if a normalized relative path escapes the project root
+ *
+ * @param normalizedPath - Path relative to project root (forward slashes)
+ * @returns true if path points outside the project root
+ */
+function isPathOutsideRoot(normalizedPath: string): boolean {
+  return normalizedPath === ".." || normalizedPath.startsWith("../")
+}
+
+/**
+ * Cache of .ignore instances loaded for directories outside the project root
+ *
+ * External .ignore files are loaded once per session (unlike the project root
+ * .ignore, which is re-read on every tool call) to keep ancestor walk-ups cheap.
+ */
+const externalIgnoreCache = new Map<string, ReturnType<typeof ignore> | null>()
+
+/**
+ * Load (and cache) the .ignore file for a directory outside the project root
+ *
+ * @param dir - Absolute directory path
+ * @returns Ignore instance or null if the directory has no .ignore
+ */
+async function loadExternalIgnore(dir: string): Promise<ReturnType<typeof ignore> | null> {
+  const cached = externalIgnoreCache.get(dir)
+  if (cached !== undefined) return cached
+
+  let ignoreLib: ReturnType<typeof ignore> | null = null
+  const file = Bun.file(join(dir, ".ignore"))
+  if (await file.exists()) {
+    ignoreLib = ignore()
+    ignoreLib.add(await file.text())
+  }
+
+  externalIgnoreCache.set(dir, ignoreLib)
+  return ignoreLib
+}
+
+/**
+ * Check an out-of-root path against the .ignore files that govern it
+ *
+ * Mirrors gitignore semantics across repositories: walk up from the target's
+ * directory to the filesystem root and test against each .ignore found,
+ * deepest first. The deepest decisive match wins - a child negation overrides
+ * a parent ignore, and vice versa. Ungoverned paths are allowed.
+ *
+ * @param targetPath - Absolute or relative target path outside the project root
+ * @param projectRoot - Project root used to resolve relative targets
+ * @param isDirectory - Whether the path represents a directory
+ * @returns true if any governing .ignore blocks the path
+ */
+async function checkExternalPath(targetPath: string, projectRoot: string, isDirectory: boolean): Promise<boolean> {
+  const absolutePath = isAbsolute(targetPath) ? targetPath : join(projectRoot, targetPath)
+  const filesystemRoot = parse(absolutePath).root
+
+  let dir = dirname(absolutePath)
+  const maxDepth = 32
+
+  for (let depth = 0; depth < maxDepth; depth++) {
+    const ignoreLib = await loadExternalIgnore(dir)
+
+    if (ignoreLib) {
+      const relPath = relative(dir, absolutePath).replace(/\\/g, "/")
+      const withSlash = isDirectory && !relPath.endsWith("/") ? relPath + "/" : relPath
+
+      if (isPathValid(withSlash)) {
+        const verdict = ignoreLib.test(withSlash)
+        if (verdict.ignored) return true
+        if (verdict.unignored) return false
+      }
+    }
+
+    const parent = dirname(dir)
+    if (dir === filesystemRoot || parent === dir) break
+    dir = parent
+  }
+
+  return false
+}
+
+/**
+ * Check if a path should be blocked by ignore patterns
+ *
+ * In-root paths are checked against the project root .ignore. Paths escaping
+ * the project root are checked against the governing .ignore chain of their
+ * own location (deepest decisive match wins).
  *
  * @param targetPath - Path to check (absolute or relative)
  * @param projectRoot - Absolute path to project root
@@ -75,15 +185,24 @@ function normalizePath(targetPath: string, projectRoot: string, isDirectory: boo
  * @returns true if path matches ignore patterns (should be blocked), false otherwise
  */
 async function isPathBlocked(targetPath: string, projectRoot: string, isDirectory: boolean): Promise<boolean> {
-  // Load .ignore file (returns null if missing - graceful degradation)
-  const ignoreLib = await loadIgnore(projectRoot)
-  if (!ignoreLib) return false // No .ignore file = allow all access
-  
-  // Normalize path to format required by ignore library
-  const normalizedPath = normalizePath(targetPath, projectRoot, isDirectory)
-  
-  // Check if path matches any ignore pattern
-  return ignoreLib.ignores(normalizedPath)
+  let normalizedPath: string
+  try {
+    normalizedPath = normalizePath(targetPath, projectRoot, isDirectory)
+  } catch {
+    // Path cannot be expressed relative to the project root - treat as external
+    return checkExternalPath(targetPath, projectRoot, isDirectory)
+  }
+
+  if (!isPathOutsideRoot(normalizedPath)) {
+    // Load .ignore file (returns null if missing - graceful degradation)
+    const ignoreLib = await loadIgnore(projectRoot)
+    if (!ignoreLib) return false // No .ignore file = allow all access
+
+    // Check if path matches any ignore pattern
+    return ignoreLib.ignores(normalizedPath)
+  }
+
+  return checkExternalPath(targetPath, projectRoot, isDirectory)
 }
 
 /**
@@ -183,6 +302,44 @@ interface PathInfo {
 }
 
 /**
+ * Build the standard access-denied error for a blocked path
+ *
+ * Message format is load-bearing: tests and downstream consumers match on
+ * "Access denied", the path, and "blocked by ignore file".
+ *
+ * @param targetPath - Path that was blocked
+ * @param reason - Optional extra context appended before the fixed suffix
+ * @returns Error with the canonical deny message
+ */
+function accessDeniedError(targetPath: string, reason?: string): Error {
+  const detail = reason ? ` (${reason})` : ""
+  return new Error(
+    `Access denied: ${targetPath} blocked by ignore file.${detail} Do NOT try to read this. Access restricted.`
+  )
+}
+
+/**
+ * Normalize any thrown error into an access-denied error
+ *
+ * Our own deny errors pass through untouched. Anything else (e.g. path
+ * normalization failures) fails closed: the tool call is rejected with the
+ * canonical message plus the underlying cause, instead of leaking a raw
+ * internal error such as "Invalid path format".
+ *
+ * @param error - Original thrown value
+ * @param targetPath - Path being checked when the error occurred
+ * @returns The original error if already a deny, otherwise a wrapped deny
+ */
+function toAccessDenied(error: unknown, targetPath: string): Error {
+  if (error instanceof Error && error.message.startsWith("Access denied:")) {
+    return error
+  }
+
+  const reason = error instanceof Error ? error.message : String(error)
+  return accessDeniedError(targetPath, `verification failed: ${reason}`)
+}
+
+/**
  * Extract path and type from tool arguments
  *
  * Maps OpenCode native tools to their path arguments and determines
@@ -237,26 +394,32 @@ function extractPathFromTool(tool: string, args: Record<string, unknown>): PathI
  * @returns Plugin hooks object
  */
 export const OpenCodeIgnore: Plugin = async ({project, client, $, directory, worktree}) => {
-  // Prefer worktree (git root) over directory for multi-worktree repos
-  const projectRoot = worktree || directory
-  
+  // Resolve the root whose .ignore governs this session; never trust the
+  // meaningless worktree="/" that opencode passes for non-git directories
+  const projectRoot = await resolveIgnoreRoot(directory, worktree)
+
   return {
     /**
      * Hook that runs before any tool execution
-     * Checks if tool's target path is blocked by .ignore patterns
+     * Checks if tool's target path is blocked by ignore patterns
+     * Fails closed: unexpected check errors reject the call as denied
      */
     "tool.execute.before": async ({tool}, {args}) => {
       const pathInfo = extractPathFromTool(tool, args)
-      
+
       // Skip tools that don't operate on paths
       if (!pathInfo) return
-      
+
       // Always allow project root to prevent blocking entire project
       if (pathInfo.path === ".") return
-      
-      // Check if path matches any ignore pattern
-      if (await isPathBlocked(pathInfo.path, projectRoot, pathInfo.isDirectory)) {
-        throw new Error(`Access denied: ${pathInfo.path} blocked by ignore file. Do NOT try to read this. Access restricted.`)
+
+      try {
+        // Check if path matches any ignore pattern
+        if (await isPathBlocked(pathInfo.path, projectRoot, pathInfo.isDirectory)) {
+          throw accessDeniedError(pathInfo.path)
+        }
+      } catch (error) {
+        throw toAccessDenied(error, pathInfo.path)
       }
     },
     
