@@ -1,6 +1,7 @@
 import type {Plugin} from "@opencode-ai/plugin"
 import ignore from "ignore"
 import {isPathValid} from "ignore"
+import {readFile} from "node:fs/promises"
 import {join, isAbsolute, relative} from "path"
 
 /**
@@ -11,14 +12,16 @@ import {join, isAbsolute, relative} from "path"
  */
 async function loadIgnore(projectRoot: string): Promise<ReturnType<typeof ignore> | null> {
   const ignorePath = join(projectRoot, ".ignore")
-  const file = Bun.file(ignorePath)
-  if (await file.exists()) {
+  try {
     const ignoreLib = ignore()
-    ignoreLib.add(await file.text())
+    ignoreLib.add(await readFile(ignorePath, "utf8"))
     return ignoreLib
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      return null
+    }
+    throw error
   }
-  
-  return null
 }
 
 /**
