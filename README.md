@@ -171,6 +171,17 @@ For `glob` and `grep` tools, additional protection filters results:
 - If `.ignore` missing, all access is allowed
 - Project root (`.`) is always accessible
 
+### Non-Git Directories
+OpenCode assigns non-git directories to a synthetic "global" project whose
+`worktree` is `/`. The plugin ignores that meaningless value and loads `.ignore`
+from the actual working directory, so protection works outside git repos too.
+
+### Paths Outside the Project Root
+File operations targeting paths outside the project root (e.g. sibling projects)
+are checked against the `.ignore` files governing the target's own directory
+chain. The deepest decisive match wins - a child negation overrides a parent
+ignore, and vice versa. Ungoverned paths are allowed.
+
 ### Error Messages
 
 When a path is blocked:
